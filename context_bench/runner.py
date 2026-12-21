@@ -251,6 +251,13 @@ class Experiment:
                                        **({} if rc.thinking else {"thinking": False}))
                     return plan.content, plan.tokens_in, plan.tokens_out, plan.latency_s
                 options["planner"] = planner
+            if rc.query_mode == "draft_then_search":
+                def drafter(t: Task, l1: ContextBlock):     # the same call an L1 run makes
+                    draft = model_client().chat(render(t, l1, rc.prompt_arm, rc.prompt_version),
+                                                temperature=rc.temperature, seed=rc.seed, max_tokens=max_out,
+                                                **({} if rc.thinking else {"thinking": False}))
+                    return draft.content, draft.tokens_in, draft.tokens_out, draft.latency_s, draft.finish_reason
+                options["drafter"] = drafter
             perf["started_at"] = _now()
             ctx = LEVELS[rc.level](task, ws, **options)
             if uses_embedder:

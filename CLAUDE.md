@@ -18,8 +18,8 @@ reasonably be done, with no thumb on the scale for or against any strategy.
 ## How work happens in this repo
 
 - **Started as a skeleton; most of it is implemented now.** What remains is stubs that `raise
-  NotImplementedError` with a docstring that is the spec (L5 `draft_then_search`, the deprioritized
-  symbol graph). Implementations are added **one piece at a time,
+  NotImplementedError` with a docstring that is the spec (the deprioritized symbol
+  graph). Implementations are added **one piece at a time,
   on request**. Implement only what you're asked to; don't fill in neighbouring stubs along the way.
 - **Each level lives in its own module (`context_bench/levels/lN_*.py`) and is self-contained.**
   Duplication between level modules is intentional, so each strategy can be read and studied on its own.
@@ -115,7 +115,9 @@ neutral instruction (`runner.SUMMARY_INSTRUCTION`), built once by `cbench index 
 pre-flight and cached in `.cache/summaries/<model>.json` by content hash. That is an index cost: runs record
 it as `summary_model`, `summary_index_tokens_in/out`, `summary_index_latency_s` (the whole repo's index),
 never in `tokens_in/out`; `summary_index_hash` says which summaries the run searched),
-`draft_then_search` (model drafts code first; the draft is the query; draft tokens count toward cost),
+`draft_then_search` (the model first answers as at L1; the lines that draft adds or changes against the repo
+are the query, in windows of 10k characters merged by rank; draft tokens count toward cost; the final call
+doesn't see the draft),
 `model_queries` (a planning call where the model writes up to 5 search queries from the task and
 target file; top 3 per query, merged to 8; planning tokens count toward cost; the planning
 instruction never mentions reuse).
@@ -263,8 +265,8 @@ indexed as `chunk_text` (path, qualname, source), the same text L5 searches. Emb
 `retrieval/dense.py` (brute-force cosine, `query_prefix` on queries only); `[embedder]` points at
 Ollama on the iGPU: `embeddinggemma-2` from 2026-11-23 (task prefixes on queries and documents:
 `query_prefix`, `document_prefix`; on repo M about as good as `qwen3-embedding:0.6b`, used before: func@8 7/12
-vs 8/12, file@8 9/12 vs 8/12). Never truncated: Ollama's `/api/embed` with `truncate=false`, 8k window; functions whole (one that doesn't fit stops the build), files in ~4k-token windows scored by their best window; `cbench index --embeddings --bulk` builds on both B60s via the GPU manager. Design and trade-offs: `docs/semantic-search-design.md`. L4 implements both retrievers (whole files indexed as `file_text`, like validate-retrieval). L5 implements `task_vs_code`, `task_vs_summary` and `model_queries` (BM25 or embed; model_queries' queries merged round-robin by rank), L7 `grep`
-and `hybrid`; other L5 modes raise NotImplementedError, and the sweep skips that
+vs 8/12, file@8 9/12 vs 8/12). Never truncated: Ollama's `/api/embed` with `truncate=false`, 8k window; functions whole (one that doesn't fit stops the build), files in ~4k-token windows scored by their best window; `cbench index --embeddings --bulk` builds on both B60s via the GPU manager. Design and trade-offs: `docs/semantic-search-design.md`. L4 implements both retrievers (whole files indexed as `file_text`, like validate-retrieval). L5 implements `task_vs_code`, `task_vs_summary`, `model_queries` and `draft_then_search` (BM25 or embed; model_queries' queries merged round-robin by rank), L7 `grep`
+and `hybrid`; a mode that isn't implemented raises NotImplementedError, and the sweep skips that
 variant only (level + retriever + query mode + agent variant), not its siblings.
 
 ## Fixtures and tasks

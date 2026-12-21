@@ -59,7 +59,7 @@ class RunConfig:
     seed: int
     repo_size: str = "S"
     retriever: str = "none"          # none | bm25 | embed | <your own>
-    query_mode: str = "none"         # none | task_vs_code | task_vs_summary | draft_then_search  (L5)
+    query_mode: str = "none"         # none | task_vs_code | task_vs_summary | model_queries | draft_then_search  (L5)
     agent_variant: str = "none"      # none | grep | hybrid  (L7)
     prompt_arm: str = "base"         # base | reuse_hint
     temperature: float | None = None  # None = server default (not sent)

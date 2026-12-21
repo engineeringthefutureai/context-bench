@@ -15,7 +15,7 @@ Variants:
                         (full source). Building the summaries is an index cost, outside the run.
     "draft_then_search" the model first drafts the code it would write (with L1 context); the draft
                         is searched against the function index; hits go into context. Draft tokens
-                        count toward cost (extra_tokens_in / extra_tokens_out).
+                        count toward cost (extra_tokens_in / extra_tokens_out). Details at the end.
     "model_queries"     model-planned retrieval: one planning call where the model, seeing the task
                         and the target file only (L1 context), writes up to N_QUERIES search queries;
                         the harness runs each through the retriever, takes the top K_PER_QUERY per
@@ -43,16 +43,31 @@ model_queries in detail
   and which query found each needed helper (from the bundle).
   Later, as a separate mode if wanted: planning with the L6 map in view ("map_queries"), so each mode
   changes one thing.
+
+draft_then_search in detail
+  Draft call: exactly the L1 run (same prompt, arm, thinking, seed and output cap), no extra instruction.
+  Query: the code the draft adds, i.e. its lines that are new or changed against the repository's files (a
+  new file: all of it). The output format returns whole files, so searching with the reply itself would
+  mostly search with the unchanged target file. Longer than QUERY_CHARS: consecutive windows, one query
+  each, merged round-robin by rank like model_queries (nothing is cut). A draft without <file> blocks is
+  read leniently (missing closing tag; without any <file> tag every fenced code block). If it still adds
+  no code, fall back to the task text and say so in the run's error, as for a draft cut off at the output
+  cap. Report the share of fallbacks next to this mode's results: those runs behave like task_vs_code.
+  Cost and records: as model_queries (extra_*, transcript.jsonl). The final call doesn't see the draft.
 """
 from __future__ import annotations
 
 import json
+import posixpath
 import re
+from difflib import SequenceMatcher
 from typing import Callable
 
+from ..apply import parse_files_lenient
 from ..chunking import import_header
 from ..retrieval.base import Retriever, chunk_text
 from ..retrieval.bm25 import BM25Retriever
+from ..retrieval.dense import windows
 from ..types import Chunk, ContextBlock, Task
 from ..workspace import Workspace
 
@@ -62,6 +77,7 @@ RETRIEVED_HEADER = ("Retrieved code from other files (the most relevant function
                     "by searching the repository):")
 N_QUERIES = 5          # model_queries: queries used from the planning reply
 K_PER_QUERY = 3        # model_queries: hits taken per query before merging
+QUERY_CHARS = 10000    # draft_then_search: longest single query, well inside the embedder's window
 
 # Appended to the normal user turn for the planning call only. Neutral: what to search for is the
 # model's call; no mention of reuse, helpers or existing code.
@@ -70,8 +86,11 @@ PLAN_INSTRUCTION = ("First step, before making the change: list up to {n} search
                     "and you will make the change in your next reply. For this step, reply with a JSON "
                     "list of strings only.")
 
-# (task, L1-style context) -> (draft_text, tokens_in, tokens_out)
-Drafter = Callable[[Task, ContextBlock], tuple[str, int, int]]
+# (task, L1-style context) -> (draft_text, tokens_in, tokens_out, latency_s, finish_reason); the runner
+# supplies it
+Drafter = Callable[[Task, ContextBlock], tuple[str, int, int, float, str | None]]
+# a fenced code block, by its info string (JSON or shell fences are pretend tool calls, not code)
+_CODE_BLOCK = re.compile(r"^```(?:python|py|sql|html|file\b[^\n]*)[ \t]*\n(.*?)^```", re.DOTALL | re.MULTILINE | re.IGNORECASE)
 # (task, L1-style context, instruction) -> (raw planning reply, tokens_in, tokens_out, latency_s); the
 # runner supplies it (same system prompt, prompt arm and thinking setting as the final call)
 Planner = Callable[[Task, ContextBlock, str], tuple[str, int, int, float]]
@@ -98,6 +117,32 @@ def parse_queries(reply: str, limit: int = N_QUERIES) -> list[str]:
             if line and not line.startswith(("<", "```", "[", "]")):
                 queries.append(line)
     return list(dict.fromkeys(queries))[:limit]
+
+
+def draft_queries(reply: str, files: dict[str, str], target_file: str) -> list[str]:
+    """draft_then_search: the code the draft adds, as search queries: per file, the lines that are new or
+    changed against `files` (path -> text), joined and split into windows of QUERY_CHARS. [] if none."""
+    drafted = parse_files_lenient(reply, target_file)
+    if "<file" not in reply and (blocks := _CODE_BLOCK.findall(reply)):
+        drafted = {target_file: "\n".join(blocks)}       # the lenient parse keeps only the last one
+    added: list[str] = []
+    for path, text in drafted.items():
+        old, new = files.get(posixpath.normpath(path), "").splitlines(), text.splitlines()
+        for op, _, _, start, end in SequenceMatcher(None, old, new, autojunk=False).get_opcodes():
+            if op in ("insert", "replace"):
+                added += [line for line in new[start:end] if line.strip()]
+    return windows("\n".join(added), QUERY_CHARS, 0) if added else []
+
+
+def _search_whole(r: Retriever, query: str, k: int) -> list[tuple[str, list[tuple[str, float]]]]:
+    """[(query, hits)]; a query the embedder refuses as too long is halved until it fits, never cut."""
+    try:
+        return [(query, r.search(query, k))]
+    except ValueError:
+        if len(query) < 200:            # not a matter of length
+            raise
+        mid = len(query) // 2
+        return _search_whole(r, query[:mid], k) + _search_whole(r, query[mid:], k)
 
 
 def _merge(results: list[list[tuple[str, float]]]) -> list[tuple[str, float]]:
@@ -157,11 +202,11 @@ def build_context(task: Task, ws: Workspace, retriever: str = "bm25",
                   query_mode: str = "task_vs_code", drafter: Drafter | None = None,
                   planner: Planner | None = None) -> ContextBlock:
     """Implemented: query_mode "task_vs_code" (query = task text), "task_vs_summary" (query = task
-    text, index = summaries in ws.summaries) and "model_queries" (needs `planner`), with "bm25" or
-    any retriever the
+    text, index = summaries in ws.summaries), "model_queries" (needs `planner`) and
+    "draft_then_search" (needs `drafter`), with "bm25" or any retriever the
     runner supplies in ws.retrievers (e.g. "embed"). The target file's own chunks are not indexed:
     the target is shown in full."""
-    if query_mode not in ("task_vs_code", "task_vs_summary", "model_queries"):
+    if query_mode not in ("task_vs_code", "task_vs_summary", "model_queries", "draft_then_search"):
         raise NotImplementedError(f"query_mode {query_mode!r}")
     path = task.target_file
     if path in ws.files:
@@ -184,6 +229,22 @@ def build_context(task: Task, ws: Workspace, retriever: str = "bm25",
     if query_mode in ("task_vs_code", "task_vs_summary"):
         queries = [task.prompt]
         hits = r.search(task.prompt, SEARCH_DEPTH)
+    elif query_mode == "draft_then_search":
+        if drafter is None:
+            raise ValueError("draft_then_search needs a drafter")
+        reply, t_in, t_out, latency, finish = drafter(task, ContextBlock(text=target, included=[path]))
+        notes = ["the draft hit the output cap"] if finish == "length" else []
+        queries = draft_queries(reply, ws.files, path)
+        if not queries:
+            queries = [task.prompt]
+            notes.append("no new code found in the draft; fell back to the task text")
+        searched = [s for q in queries for s in _search_whole(r, q, SEARCH_DEPTH)]
+        queries, per_query = [q for q, _ in searched], [h for _, h in searched]
+        hits = _merge(per_query)
+        extra["note"] = "draft_then_search: " + "; ".join(notes) if notes else None
+        extra.update(extra_tokens_in=t_in, extra_tokens_out=t_out, extra_latency_s=latency,
+                     transcript=[{"step": "draft", "reply": reply, "finish_reason": finish, "queries": queries,
+                                  "hits": {q: [d for d, _ in h[:TOP_CHUNKS]] for q, h in zip(queries, per_query)}}])
     else:
         if planner is None:
             raise ValueError("model_queries needs a planner")

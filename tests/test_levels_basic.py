@@ -82,7 +82,7 @@ def test_l5_skips_overlapping_chunks_and_unimplemented_variants():
     with pytest.raises(NotImplementedError):
         LEVELS["L5"](TASKS["reuse-002"], WS, retriever="embed")
     with pytest.raises(NotImplementedError):
-        LEVELS["L5"](TASKS["reuse-002"], WS, query_mode="draft_then_search")
+        LEVELS["L5"](TASKS["reuse-002"], WS, query_mode="not_a_mode")
 
 
 def test_l5_model_queries_plans_merges_and_falls_back():
