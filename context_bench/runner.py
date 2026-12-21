@@ -240,6 +240,9 @@ class Experiment:
             if uses_embedder:
                 self.embedder().stats.reset()
             options = _level_options(rc)
+            if rc.query_mode == "task_vs_summary":      # built in the pre-flight; its cost is the index's
+                ws.summaries, meta = self.summary_index(ws, rc.model)
+                perf.update(summary_model=rc.model, **meta)
             if rc.query_mode == "model_queries":
                 def planner(t: Task, l1: ContextBlock, instruction: str):
                     msgs = render(t, l1, rc.prompt_arm, rc.prompt_version)
@@ -643,6 +646,15 @@ class Experiment:
         if needs_embed:
             print(f"pre-flight: embedding indexes for {', '.join(needs_embed)}", file=sys.stderr, flush=True)
             self.build_indexes(needs_embed)
+        # task_vs_summary: the summaries (one model call per function, the run's model) and their
+        # embeddings, once per repo and model, outside every run's cost
+        for size, model in sorted({(rc.repo_size, rc.model) for rc in todo if rc.query_mode == "task_vs_summary"},
+                                  key=lambda x: ("SML".index(x[0]), x[1])):
+            print(f"pre-flight: function summaries for {size} [{model}]", file=sys.stderr, flush=True)
+            self.build_summaries(size, model)
+            if any(rc.retriever == "embed" for rc in todo
+                   if (rc.repo_size, rc.model, rc.query_mode) == (size, model, "task_vs_summary")):
+                self.embed_summaries(size, model)
         unimplemented: set[str] = set()
         failed: list[str] = []
         lock = threading.Lock()
@@ -976,9 +988,72 @@ class Experiment:
                 print("  index " + lines[-1], file=sys.stderr, flush=True)
         return lines
 
+    def _summary_cache(self, model_key: str) -> Path:
+        return self._path(self.config["paths"]["cache"]) / "summaries" / f"{model_key}.json"
+
     def build_summaries(self, repo_size: str, model_key: str) -> int:
-        """Cache one-line summaries per function (for L5 task_vs_summary)."""
-        raise NotImplementedError
+        """Cache one-line summaries per function (for L5 task_vs_summary). cbench index --summaries and
+        the sweep's pre-flight: one summarize_chunk call per function/class of the repo that has none yet,
+        stored in [paths].cache/summaries/<model>.json under summary_key(chunk_text), so a repeated or
+        interrupted build only asks for what is missing (saved every 25) and repos that share functions
+        (S inside M) share summaries. A one-off index cost: each summary keeps its tokens, and runs report
+        the repo's total as summary_index_tokens_in/out, never in their own tokens. Returns the number of
+        new summaries; raises on a model error (what was done so far stays cached)."""
+        from .retrieval.base import chunk_text
+        ws = load_workspace(self._path(self.config["repos"][repo_size]))
+        path = self._summary_cache(model_key)
+        cache = _load_summaries(path)
+        todo = {summary_key(t): (c.qualname, t) for c in ws.chunks
+                if summary_key(t := chunk_text(c)) not in cache}
+        start = time.monotonic()
+        try:
+            for i, (key, (qualname, text)) in enumerate(todo.items(), 1):
+                summary, t_in, t_out, latency, finish = summarize_chunk(self._client(model_key), text)
+                cache[key] = {"qualname": qualname, "summary": summary, "tokens_in": t_in,
+                              "tokens_out": t_out, "latency_s": round(latency, 2), "finish_reason": finish}
+                if i % 25 == 0:
+                    _save_summaries(path, cache)
+        finally:
+            if todo:
+                _save_summaries(path, cache)
+        _, meta = self.summary_index(ws, model_key)
+        cut = sum(cache[summary_key(chunk_text(c))].get("finish_reason") not in (None, "stop") for c in ws.chunks)
+        print(f"  summaries {repo_size} [{model_key}]: {len(ws.chunks)} functions, {len(todo)} new, index tokens "
+              f"in={meta['summary_index_tokens_in']} out={meta['summary_index_tokens_out']}, "
+              f"{meta['summary_index_latency_s']}s of model time, {cut} not ended by the model (check them), "
+              f"hash {meta['summary_index_hash']}, {time.monotonic() - start:.0f}s", file=sys.stderr, flush=True)
+        return len(todo)
+
+    def summary_index(self, ws: Workspace, model_key: str) -> tuple[dict[str, str], dict]:
+        """(qualname -> summary, the index's record fields) for every function/class in ws, from the cache
+        build_summaries fills: summary_index_tokens_in/out and _latency_s (the whole repo's index, a one-off
+        cost) and summary_index_hash (sha256 over the qualname/summary pairs, 12 hex: which summaries a run
+        searched; a rebuilt or changed index gets a new one). Raises if any is missing."""
+        from .retrieval.base import chunk_text
+        cache = _load_summaries(self._summary_cache(model_key))
+        found = {c.qualname: cache.get(summary_key(chunk_text(c))) for c in ws.chunks}
+        if missing := [q for q, e in found.items() if e is None]:
+            raise RuntimeError(f"{len(missing)} of {len(found)} functions have no summary for {model_key} "
+                               f"(first: {missing[0]}); run `cbench index --summaries --model {model_key}`")
+        summaries = {q: e["summary"] for q, e in found.items()}
+        pairs = "".join(f"{q}\t{summaries[q]}\n" for q in sorted(summaries))
+        return summaries, {"summary_index_tokens_in": sum(e["tokens_in"] for e in found.values()),
+                           "summary_index_tokens_out": sum(e["tokens_out"] for e in found.values()),
+                           "summary_index_latency_s": round(sum(e["latency_s"] for e in found.values()), 2),
+                           "summary_index_hash": hashlib.sha256(pairs.encode()).hexdigest()[:12]}
+
+    def embed_summaries(self, repo_size: str, model_key: str) -> str:
+        """Embed the summary texts the task_vs_summary index searches (l5_function_rag.summary_text), so
+        the vectors are cached before any run, as build_indexes does for chunk_text. Returns a report line."""
+        from .levels.l5_function_rag import summary_text
+        ws = load_workspace(self._path(self.config["repos"][repo_size]))
+        summaries, _ = self.summary_index(ws, model_key)
+        start = time.monotonic()
+        self.retrievers()["embed"]().index([c.qualname for c in ws.chunks],
+                                           [summary_text(c, summaries[c.qualname]) for c in ws.chunks])
+        line = f"{repo_size} summaries [{model_key}]: {len(ws.chunks)} texts, {time.monotonic() - start:.0f}s"
+        print("  index " + line, file=sys.stderr, flush=True)
+        return line
 
     def validate_retrieval(self, retrievers: list[str], repo_size: str = "S") -> str:
         """recall@1/3/8 of planted helpers per retriever, function and file level (query = task
@@ -1003,6 +1078,45 @@ class Experiment:
 
 
 
+
+# L5 task_vs_summary: one-line summaries per function, built at index time (cbench index --summaries,
+# sweep pre-flight), never inside a run. Neutral on purpose: what the code does, nothing about reuse.
+# Deterministic and independent of the run's thinking arm, so both arms search the same index.
+SUMMARY_INSTRUCTION = ("Describe what this Python function or class does in one plain-English sentence "
+                       "of at most 25 words. Reply with that sentence only.")
+SUMMARY_MAX_TOKENS = 128
+SUMMARY_SEED = 0
+
+
+def summary_key(text: str) -> str:
+    """Cache key of a summary: sha256 over the generation settings (instruction, max tokens, seed) and the
+    function's chunk_text, so a changed setting or function gets a new summary and an unchanged one is
+    reused across repos."""
+    return hashlib.sha256(f"{SUMMARY_INSTRUCTION}\0{SUMMARY_MAX_TOKENS}\0{SUMMARY_SEED}\0{text}".encode()).hexdigest()
+
+
+def _load_summaries(path: Path) -> dict[str, dict]:
+    return json.loads(path.read_text()) if path.is_file() else {}
+
+
+def _save_summaries(path: Path, cache: dict[str, dict]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(f".json.{os.getpid()}.{threading.get_ident()}.tmp")   # writers never share one
+    tmp.write_text(json.dumps(cache, indent=0, sort_keys=True))
+    tmp.replace(path)
+
+
+def summarize_chunk(client, text: str) -> tuple[str, int, int, float, str | None]:
+    """One model call: (summary, tokens_in, tokens_out, latency_s, finish_reason) for one function or class, given
+    its chunk_text (path, qualname, source). Temperature 0, thinking off, fixed seed. The reply is cut
+    to its first non-empty line, without surrounding quotes or backticks; raises if nothing is left."""
+    msgs = [{"role": "user", "content": f"{SUMMARY_INSTRUCTION}\n\n```python\n{text}\n```"}]
+    r = client.chat(msgs, temperature=0, seed=SUMMARY_SEED, max_tokens=SUMMARY_MAX_TOKENS, thinking=False)
+    lines = (ln.strip().strip("`'\"").strip() for ln in (r.content or "").splitlines())
+    line = next((ln for ln in lines if ln), "")
+    if not line:
+        raise ValueError(f"empty summary (finish_reason={r.finish_reason})")
+    return line, r.tokens_in, r.tokens_out, r.latency_s, r.finish_reason
 
 def _seen_text(run_dir: Path) -> str | None:
     """What the levels put in front of the model, from a bundle: the <context> block plus every

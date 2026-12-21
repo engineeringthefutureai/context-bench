@@ -163,6 +163,21 @@ def embedder_performance(rows: list[dict]) -> list[str]:
                    "tokens/s", "texts/s"], table) if table else []
 
 
+def summary_indexes(rows: list[dict]) -> list[str]:
+    """L5 task_vs_summary: one row per (summary model, repo) with its runs and the one-off cost of the
+    repo's summary index (latest value recorded), kept apart from the runs' own tokens."""
+    groups: dict[tuple[str, str], list[dict]] = {}
+    for r in rows:
+        if r.get("summary_model"):
+            groups.setdefault((r["summary_model"], r["repo_size"]), []).append(r)
+    table = [[model, size, len(rs), rs[-1]["summary_index_tokens_in"], rs[-1]["summary_index_tokens_out"],
+              f"{rs[-1].get('summary_index_latency_s') or 0:.0f}s",
+              ", ".join(sorted({str(r.get("summary_index_hash")) for r in rs}))]
+             for (model, size), rs in sorted(groups.items())]
+    return _table(["Summary model", "repo", "runs", "index tokens in", "index tokens out", "index model time",
+                   "index hash"], table) if table else []
+
+
 def report(path: Path, grades_path: Path | None = None) -> str:
     """Label counts and reuse rate per configuration, reuse when the helper was seen vs not
     seen, and usage per configuration: mean tokens in/out, max peak_ctx_tokens (and % of the
@@ -238,6 +253,11 @@ def report(path: Path, grades_path: Path | None = None) -> str:
                 " and queries), share served from the on-disk cache, time waiting on the server, and its"
                 " throughput while busy.", ""]
         out += emb
+    if summ := summary_indexes(rows):
+        out += ["", "## Summary indexes (L5 task_vs_summary)", "",
+                "One-off cost of the one-line function summaries per repo and model, built before the runs;"
+                " not included in the runs' tokens above.", ""]
+        out += summ
 
     if grades_path is not None:
         from .grade import report as grade_report

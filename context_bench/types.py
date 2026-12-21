@@ -158,6 +158,14 @@ class RunResult:
     embed_tokens: int = 0               # tokens the embedding server reported for them
     embed_s: float = 0.0                # wall time waiting on the embedding server
     embed_cache_hits: int = 0           # texts served from the on-disk cache instead
+    # L5 task_vs_summary index (added 2026-12-20; None for other runs): the one-line summaries of every
+    # function in the repo, built once per repo and model before the runs; their cost is the index's,
+    # not part of tokens_in / tokens_out
+    summary_model: str | None = None            # model key that wrote the summaries (the run's model)
+    summary_index_tokens_in: int | None = None  # tokens of building the repo's whole summary index
+    summary_index_tokens_out: int | None = None
+    summary_index_latency_s: float | None = None  # model time of building it (sum over its summaries)
+    summary_index_hash: str | None = None       # which summaries the run searched (runner.summary_index)
     tokens_cacheable: int = 0           # input tokens that repeat an earlier turn's prompt exactly (tool
                                         #   loops: each turn resends the previous prompt), i.e. what any
                                         #   prefix-caching provider could bill at the cached rate

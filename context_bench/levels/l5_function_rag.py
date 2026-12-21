@@ -8,7 +8,11 @@ Variants:
   query_mode =
     "task_vs_code"      task text searched against function source (naive baseline)
     "task_vs_summary"   task text searched against one-line natural-language summaries of each
-                        function (generated once at index time and cached)
+                        function (generated once at index time and cached; the runner fills
+                        ws.summaries). Each function is indexed as path, qualname and its summary,
+                        i.e. chunk_text with the source replaced by the summary, so this mode changes
+                        one thing against task_vs_code. Hits are shown exactly as in task_vs_code
+                        (full source). Building the summaries is an index cost, outside the run.
     "draft_then_search" the model first drafts the code it would write (with L1 context); the draft
                         is searched against the function index; hits go into context. Draft tokens
                         count toward cost (extra_tokens_in / extra_tokens_out).
@@ -152,11 +156,12 @@ def _render(picked: list[Chunk], ws: Workspace) -> str:
 def build_context(task: Task, ws: Workspace, retriever: str = "bm25",
                   query_mode: str = "task_vs_code", drafter: Drafter | None = None,
                   planner: Planner | None = None) -> ContextBlock:
-    """Implemented: query_mode "task_vs_code" (query = task text) and "model_queries" (needs
-    `planner`), with "bm25" or any retriever the
+    """Implemented: query_mode "task_vs_code" (query = task text), "task_vs_summary" (query = task
+    text, index = summaries in ws.summaries) and "model_queries" (needs `planner`), with "bm25" or
+    any retriever the
     runner supplies in ws.retrievers (e.g. "embed"). The target file's own chunks are not indexed:
     the target is shown in full."""
-    if query_mode not in ("task_vs_code", "model_queries"):
+    if query_mode not in ("task_vs_code", "task_vs_summary", "model_queries"):
         raise NotImplementedError(f"query_mode {query_mode!r}")
     path = task.target_file
     if path in ws.files:
@@ -166,10 +171,17 @@ def build_context(task: Task, ws: Workspace, retriever: str = "bm25",
     chunks = [c for c in ws.chunks if c.path != path]
     by_id = {c.qualname: c for c in chunks}
     r = _make_retriever(retriever, ws)
-    r.index([c.qualname for c in chunks], [chunk_text(c) for c in chunks])
+    if query_mode == "task_vs_summary":
+        missing = [c.qualname for c in chunks if not ws.summaries.get(c.qualname)]
+        if missing:
+            raise ValueError(f"task_vs_summary: {len(missing)} functions have no summary (first: {missing[0]}); "
+                             "build them with `cbench index --summaries`")
+        r.index([c.qualname for c in chunks], [summary_text(c, ws.summaries[c.qualname]) for c in chunks])
+    else:
+        r.index([c.qualname for c in chunks], [chunk_text(c) for c in chunks])
 
     extra = dict(extra_tokens_in=0, extra_tokens_out=0, extra_latency_s=0.0, transcript=[], note=None)
-    if query_mode == "task_vs_code":
+    if query_mode in ("task_vs_code", "task_vs_summary"):
         queries = [task.prompt]
         hits = r.search(task.prompt, SEARCH_DEPTH)
     else:
@@ -190,6 +202,12 @@ def build_context(task: Task, ws: Workspace, retriever: str = "bm25",
     text = target + ("\n\n" + _render(picked, ws) if picked else "")
     return ContextBlock(text=text, included=[path] + [c.qualname for c in picked],
                         retrieved=[c.qualname for c in picked], queries=queries, **extra)
+
+
+def summary_text(c: Chunk, summary: str) -> str:
+    """What a function is indexed by in task_vs_summary: chunk_text with the source replaced by the
+    one-line summary (path, qualname, summary)."""
+    return f"{c.path}\n{c.qualname}\n{summary}"
 
 
 def _lang(path: str) -> str:

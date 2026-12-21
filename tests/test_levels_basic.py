@@ -82,7 +82,7 @@ def test_l5_skips_overlapping_chunks_and_unimplemented_variants():
     with pytest.raises(NotImplementedError):
         LEVELS["L5"](TASKS["reuse-002"], WS, retriever="embed")
     with pytest.raises(NotImplementedError):
-        LEVELS["L5"](TASKS["reuse-002"], WS, query_mode="task_vs_summary")
+        LEVELS["L5"](TASKS["reuse-002"], WS, query_mode="draft_then_search")
 
 
 def test_l5_model_queries_plans_merges_and_falls_back():
@@ -103,6 +103,32 @@ def test_l5_model_queries_plans_merges_and_falls_back():
     bad = LEVELS["L5"](TASKS["reuse-002"], WS, query_mode="model_queries", planner=lambda *a: ("<file>", 1, 1, 0.1))
     assert bad.queries == [TASKS["reuse-002"].prompt] and "fell back" in bad.note
 
+
+
+def test_l5_task_vs_summary_searches_summaries_and_shows_source():
+    import pytest
+    from context_bench.levels.l5_function_rag import summary_text
+    task = TASKS["reuse-002"]
+    ws = load_workspace(ROOT / "fixtures" / "repo_S")
+    # every function gets an unrelated summary, except the helper the task needs: so a hit can only
+    # come from the summary text (the source is not indexed in this mode)
+    ws.summaries = {c.qualname: "Returns a value." for c in ws.chunks}
+    ws.summaries["shopkit.utils.text.slug_for_title"] = "Makes a URL slug from a product title."
+    ctx = LEVELS["L5"](task, ws, query_mode="task_vs_summary")
+    assert ctx.retrieved[0] == "shopkit.utils.text.slug_for_title" and ctx.queries == [task.prompt]
+    assert task.target_file not in {c.path for c in ws.chunks if c.qualname in ctx.retrieved}
+    assert "def slug_for_title" in ctx.text and "Makes a URL slug" not in ctx.text    # source shown, not summary
+    assert (ctx.extra_tokens_in, ctx.extra_tokens_out, ctx.transcript) == (0, 0, [])
+    # swap the summaries: the ranking follows the summary, not the code
+    decoy = next(c.qualname for c in ws.chunks if c.path not in (task.target_file, "shopkit/utils/text.py"))
+    ws.summaries[decoy], ws.summaries["shopkit.utils.text.slug_for_title"] = (
+        ws.summaries["shopkit.utils.text.slug_for_title"], "Returns a value.")
+    assert LEVELS["L5"](task, ws, query_mode="task_vs_summary").retrieved[0] == decoy
+    c = next(c for c in ws.chunks if c.qualname == "shopkit.utils.text.slug_for_title")
+    assert summary_text(c, "s") == f"{c.path}\n{c.qualname}\ns"
+    del ws.summaries["shopkit.utils.text.slug_for_title"]
+    with pytest.raises(ValueError, match="cbench index --summaries"):
+        LEVELS["L5"](task, ws, query_mode="task_vs_summary")
 
 def test_l4_target_plus_top_files_whole():
     task = TASKS["reuse-002"]
