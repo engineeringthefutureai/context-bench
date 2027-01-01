@@ -16,6 +16,7 @@ Grading is a separate, later stage: `cbench grade` (context_bench/grade.py).
 """
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import os
@@ -1038,17 +1039,18 @@ class Experiment:
         cache = _load_summaries(path)
         todo = {summary_key(t): (c.qualname, t) for c in ws.chunks
                 if summary_key(t := chunk_text(c)) not in cache}
-        start = time.monotonic()
+        start, new = time.monotonic(), {}
         try:
             for i, (key, (qualname, text)) in enumerate(todo.items(), 1):
                 summary, t_in, t_out, latency, finish = summarize_chunk(self._client(model_key), text)
-                cache[key] = {"qualname": qualname, "summary": summary, "tokens_in": t_in,
-                              "tokens_out": t_out, "latency_s": round(latency, 2), "finish_reason": finish}
+                new[key] = {"qualname": qualname, "summary": summary, "tokens_in": t_in,
+                            "tokens_out": t_out, "latency_s": round(latency, 2), "finish_reason": finish}
                 if i % 25 == 0:
-                    _save_summaries(path, cache)
+                    _save_summaries(path, new)
         finally:
-            if todo:
-                _save_summaries(path, cache)
+            if new:
+                _save_summaries(path, new)
+        cache = _load_summaries(path)
         _, meta = self.summary_index(ws, model_key)
         cut = sum(cache[summary_key(chunk_text(c))].get("finish_reason") not in (None, "stop") for c in ws.chunks)
         print(f"  summaries {repo_size} [{model_key}]: {len(ws.chunks)} functions, {len(todo)} new, index tokens "
@@ -1061,13 +1063,14 @@ class Experiment:
         """(qualname -> summary, the index's record fields) for every function/class in ws, from the cache
         build_summaries fills: summary_index_tokens_in/out and _latency_s (the whole repo's index, a one-off
         cost) and summary_index_hash (sha256 over the qualname/summary pairs, 12 hex: which summaries a run
-        searched; a rebuilt or changed index gets a new one). Raises if any is missing."""
+        searched; a rebuilt or changed index gets a new one). Raises ValueError if any is missing: that run
+        fails, not the sweep's worker."""
         from .retrieval.base import chunk_text
         cache = _load_summaries(self._summary_cache(model_key))
         found = {c.qualname: cache.get(summary_key(chunk_text(c))) for c in ws.chunks}
         if missing := [q for q, e in found.items() if e is None]:
-            raise RuntimeError(f"{len(missing)} of {len(found)} functions have no summary for {model_key} "
-                               f"(first: {missing[0]}); run `cbench index --summaries --model {model_key}`")
+            raise ValueError(f"{len(missing)} of {len(found)} functions have no summary for {model_key} "
+                             f"(first: {missing[0]}); run `cbench index --summaries --model {model_key}`")
         summaries = {q: e["summary"] for q, e in found.items()}
         pairs = "".join(f"{q}\t{summaries[q]}\n" for q in sorted(summaries))
         return summaries, {"summary_index_tokens_in": sum(e["tokens_in"] for e in found.values()),
@@ -1132,11 +1135,15 @@ def _load_summaries(path: Path) -> dict[str, dict]:
     return json.loads(path.read_text()) if path.is_file() else {}
 
 
-def _save_summaries(path: Path, cache: dict[str, dict]) -> None:
+def _save_summaries(path: Path, new: dict[str, dict]) -> None:
+    """Add `new` to the cache file, keeping what other builders (threads or processes) saved meanwhile. A
+    summary already on disk wins, so runs that searched it keep their summary_index_hash."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(f".json.{os.getpid()}.{threading.get_ident()}.tmp")   # writers never share one
-    tmp.write_text(json.dumps(cache, indent=0, sort_keys=True))
-    tmp.replace(path)
+    with open(path.with_suffix(".lock"), "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)            # per open file, so it holds between threads too
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps({**new, **_load_summaries(path)}, indent=0, sort_keys=True))
+        tmp.replace(path)
 
 
 def summarize_chunk(client, text: str) -> tuple[str, int, int, float, str | None]:

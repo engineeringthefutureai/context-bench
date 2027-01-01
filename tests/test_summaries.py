@@ -99,7 +99,7 @@ def test_build_summaries_caches_resumes_and_reports_the_index_cost(tmp_path):
     assert cache[summary_key(chunk_text(c))]["finish_reason"] == "stop" and len(meta["summary_index_hash"]) == 12
     del cache[summary_key(chunk_text(c))]                       # resume: only the missing one is asked for
     cache_file.write_text(json.dumps(cache))
-    with pytest.raises(RuntimeError, match="cbench index --summaries"):
+    with pytest.raises(ValueError, match="cbench index --summaries"):
         exp.summary_index(ws, exp.default_model)
     assert exp.build_summaries("S", exp.default_model) == 1 and client.summary_calls == n + 1
     assert exp.summary_index(ws, exp.default_model)[1] == meta          # same summaries: same hash
@@ -111,7 +111,7 @@ def test_task_vs_summary_run_keeps_the_index_cost_out_of_the_run(tmp_path):
     exp = _experiment(tmp_path, client)
     rc = RunConfig(task_id="reuse-002", level="L5", model=exp.default_model, seed=1, retriever="bm25",
                    query_mode="task_vs_summary", thinking=False)
-    with pytest.raises(RuntimeError, match="no summary"):        # not built: the run doesn't build it
+    with pytest.raises(ValueError, match="no summary"):        # not built: the run doesn't build it
         exp.run_one(rc)
     assert client.summary_calls == 0
     exp.build_summaries("S", exp.default_model)
@@ -254,3 +254,53 @@ def test_failed_summary_embedding_keeps_the_bm25_runs(tmp_path, monkeypatch):
     monkeypatch.setattr(exp, "embed_summaries", refuse)
     exp.sweep(repo_sizes=["S"], task_ids=["reuse-002"], thinking=False)
     assert [r["retriever"] for r in _rows(tmp_path)] == ["bm25"]
+
+
+def test_concurrent_builds_keep_each_others_summaries(tmp_path):
+    """Another builder finishes repo M while this one is halfway through S: both indexes stay complete."""
+    other = _experiment(tmp_path, ModelFake())
+
+    class Interrupted(ModelFake):
+        def chat(self, messages, **kw):
+            if self.summary_calls == 5:
+                other.build_summaries("M", other.default_model)
+            return super().chat(messages, **kw)
+    exp = _experiment(tmp_path, Interrupted())
+    exp.build_summaries("S", exp.default_model)
+    for size in "SM":
+        ws = load_workspace(ROOT / "fixtures" / f"repo_{size}")
+        assert len(exp.summary_index(ws, exp.default_model)[0]) == len(ws.chunks)
+
+
+@pytest.mark.parametrize("pool", ["threads", "processes"])
+def test_saving_summaries_merges_under_a_lock(tmp_path, pool):
+    import multiprocessing
+    from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+    from context_bench.runner import _load_summaries, _save_summaries
+    path = tmp_path / "summaries" / "a-model-1.5.json"
+    make = (ThreadPoolExecutor(8) if pool == "threads" else
+            ProcessPoolExecutor(4, mp_context=multiprocessing.get_context("spawn")))
+    with make as ex:
+        list(ex.map(_save_summaries, [path] * 100, [{f"k{i}": {"summary": str(i)}} for i in range(100)]))
+    assert _load_summaries(path) == {f"k{i}": {"summary": str(i)} for i in range(100)}
+    _save_summaries(path, {"k1": {"summary": "later"}})
+    assert _load_summaries(path)["k1"] == {"summary": "1"}              # the first one saved stays
+
+
+@pytest.mark.parametrize("clean", [False, True])
+def test_run_with_a_missing_summary_fails_alone(tmp_path, monkeypatch, capsys, clean):
+    exp = _experiment(tmp_path, ModelFake())
+    exp.config["config"] = [BM25_SUMMARY, L1]
+    monkeypatch.setattr(exp, "make_cold", lambda *a: "reset")
+    build = exp.build_summaries
+
+    def build_then_lose_one(size, model):
+        build(size, model)
+        path = exp._summary_cache(model)
+        cache = json.loads(path.read_text())
+        cache.popitem()
+        path.write_text(json.dumps(cache))
+    monkeypatch.setattr(exp, "build_summaries", build_then_lose_one)
+    exp.sweep(repo_sizes=["S"], task_ids=["reuse-002"], thinking=False, clean=clean)
+    assert [r["level"] for r in _rows(tmp_path)] == ["L1"]
+    assert "1 runs failed" in capsys.readouterr().err
