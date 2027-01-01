@@ -206,3 +206,51 @@ def test_hosted_model_gets_no_client_and_no_request(tmp_path, monkeypatch, capsy
     with pytest.raises(NotImplementedError, match="hosted model API"):
         exp.build_summaries("S", hosted)
     assert (made, requests) == ([], [])
+
+
+L1 = {"level": "L1"}
+BM25_SUMMARY = {"level": "L5", "retriever": "bm25", "query_mode": "task_vs_summary"}
+
+
+def _rows(tmp_path):
+    path = tmp_path / "results.jsonl"
+    return [json.loads(x) for x in path.read_text().splitlines()] if path.is_file() else []
+
+
+@pytest.mark.parametrize("failure", ["empty reply", "model error"])
+def test_failed_summary_index_drops_only_its_runs_and_is_retried(tmp_path, capsys, failure):
+    import httpx
+
+    class Flaky(ModelFake):
+        broken = True
+
+        def chat(self, messages, **kw):
+            r = super().chat(messages, **kw)
+            if self.broken and messages[-1]["content"].startswith(SUMMARY_INSTRUCTION) and self.summary_calls == 5:
+                if failure == "model error":
+                    raise httpx.ReadTimeout("timed out")
+                r.content = ""
+            return r
+    client = Flaky()
+    exp = _experiment(tmp_path, client)
+    exp.config["config"] = [BM25_SUMMARY, L1]
+    exp.sweep(repo_sizes=["S"], task_ids=["reuse-002"], thinking=False)
+    assert [r["level"] for r in _rows(tmp_path)] == ["L1"]              # the unrelated run was done
+    err = capsys.readouterr().err
+    assert "no summary index for S" in err and "dropping its 1 task_vs_summary runs" in err
+    assert "1 runs failed" in err and "(summary index)" in err          # and again in the closing line
+    client.broken = False
+    exp.sweep(repo_sizes=["S"], task_ids=["reuse-002"], thinking=False)
+    assert [r["query_mode"] for r in _rows(tmp_path)] == ["none", "task_vs_summary"]
+
+
+def test_failed_summary_embedding_keeps_the_bm25_runs(tmp_path, monkeypatch):
+    exp = _experiment(tmp_path, ModelFake())
+    exp.config["config"] = [BM25_SUMMARY, {**BM25_SUMMARY, "retriever": "embed"}]
+    monkeypatch.setattr(exp, "build_indexes", lambda sizes: [])
+
+    def refuse(size, model):
+        raise ValueError("embedder refused")
+    monkeypatch.setattr(exp, "embed_summaries", refuse)
+    exp.sweep(repo_sizes=["S"], task_ids=["reuse-002"], thinking=False)
+    assert [r["retriever"] for r in _rows(tmp_path)] == ["bm25"]

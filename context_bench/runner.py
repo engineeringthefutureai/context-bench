@@ -629,7 +629,8 @@ class Experiment:
         the report reads the latest per run_id). Failures aren't written, so they retry. Configs that
         collapse to the same run_id (e.g. a thinking arm under --no-thinking) run once.
         A level or variant that isn't implemented yet is skipped (reported once); a server error (timeout,
-        connection, HTTP status) skips that run, so the next `cbench run` retries it.
+        connection, HTTP status) skips that run, so the next `cbench run` retries it. So does a summary index
+        that can't be built in the pre-flight, for the task_vs_summary runs of that repo and model.
         clean=True: serial (one run at a time, each model's first server only) and the prefix cache is
         made cold before every run (make_cold: a cache reset, with a full restart on the first run,
         every CBENCH_RESTART_EVERY runs and when host memory runs low). A failed restart stops the sweep.
@@ -658,17 +659,26 @@ class Experiment:
             self.build_indexes(needs_embed)
         # task_vs_summary: the summaries (one model call per function, the run's model) and their
         # embeddings, once per repo and model, outside every run's cost. Not for hosted models: run_one
-        # rejects those runs
+        # rejects those runs. An index that can't be built drops only the runs that need it; they stay
+        # unrecorded, so the next sweep tries again
+        failed: list[str] = []
         for size, model in sorted({(rc.repo_size, rc.model) for rc in todo
                                    if rc.query_mode == "task_vs_summary" and not self._hosted(rc.model)},
                                   key=lambda x: ("SML".index(x[0]), x[1])):
             print(f"pre-flight: function summaries for {size} [{model}]", file=sys.stderr, flush=True)
-            self.build_summaries(size, model)
-            if any(rc.retriever == "embed" for rc in todo
-                   if (rc.repo_size, rc.model, rc.query_mode) == (size, model, "task_vs_summary")):
-                self.embed_summaries(size, model)
+            need = [rc for rc in todo if (rc.repo_size, rc.model, rc.query_mode) == (size, model, "task_vs_summary")]
+            try:
+                self.build_summaries(size, model)
+                need = [rc for rc in need if rc.retriever == "embed"]       # only these need the vectors
+                if need:
+                    self.embed_summaries(size, model)
+            except Exception as e:
+                dropped = {rc.run_id for rc in need}
+                todo = [rc for rc in todo if rc.run_id not in dropped]
+                failed += [f"[{rc.task_id} {config_label(asdict(rc))}] (summary index)" for rc in need]
+                print(f"pre-flight: no summary index for {size} [{model}], dropping its {len(need)} task_vs_summary "
+                      f"runs, will retry next run: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
         unimplemented: set[str] = set()
-        failed: list[str] = []
         lock = threading.Lock()
         counter = iter(range(1, len(todo) + 1))
         numbers: dict[str, int] = {}
