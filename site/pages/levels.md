@@ -48,7 +48,7 @@ The variants differ in the retriever and in what the retriever searches with:
 - **L5 bm25 model_queries** and **L5 embed model_queries** first make a separate planning call. The model sees the target file and the task, as at L1, and is asked for up to five search queries for code relevant to the change, as a JSON list. The planning instruction never mentions reuse, helpers or existing code. The harness runs every query through the retriever, takes the top three hits of each, merges them round-robin by rank (every query's first hit, then every second hit, and so on) and keeps at most eight, the same budget as the other variants. If the reply doesn't parse, the task text becomes the only query and the run says so. The planning call's tokens count toward the run's cost.
 - **L5 embed task_vs_code +hint** adds the `reuse_hint` line, as at L1, to see whether the instruction matters once relevant code is actually in view.
 
-Two further modes are specified but not yet built, so the sweep skips them: `task_vs_summary`, which would search one-line summaries of each function instead of its code, and `draft_then_search`, in which the model would first draft the change and the draft would serve as the query.
+Two further modes are implemented but have no published results yet: `task_vs_summary`, which searches one-line summaries of each function instead of its code, and `draft_then_search`, in which the model first drafts the change and the code the draft adds serves as the query.
 
 ## L6: the repository map
 
