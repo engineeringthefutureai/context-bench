@@ -42,7 +42,9 @@ def build_parser() -> argparse.ArgumentParser:
                           "CBENCH_RESTART_CMD; optional CBENCH_READY_TIMEOUT (s)")
 
     idx = sub.add_parser("index", help="build caches: embedding indexes (--embeddings), function summaries")
-    idx.add_argument("--summaries", action="store_true")
+    idx.add_argument("--summaries", action="store_true",
+                     help="one-line summaries per function for L5 task_vs_summary, written by --model (default: "
+                          "the sweep's first model); with --embeddings their vectors too")
     idx.add_argument("--embeddings", action="store_true", help="embed every file and function of the repos now")
     idx.add_argument("--bulk", action="store_true",
                      help="with --embeddings: build on both B60s through the GPU manager ([bulk_index]; vLLM "
@@ -122,6 +124,8 @@ def main(argv: list[str] | None = None) -> None:
         if args.summaries:
             for size in sizes:
                 exp.build_summaries(size, args.model or exp.default_model)
+                if args.embeddings:      # the vectors the embed retriever searches in task_vs_summary
+                    exp.embed_summaries(size, args.model or exp.default_model)
         return
     if args.cmd == "validate-retrieval":
         exp = Experiment(Path(args.config))

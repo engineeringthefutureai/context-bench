@@ -16,6 +16,7 @@ Grading is a separate, later stage: `cbench grade` (context_bench/grade.py).
 """
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import os
@@ -127,6 +128,11 @@ class Experiment:
         m = self.config["models"][model_key]
         return m.get("base_urls") or [m["base_url"]]
 
+    def _hosted(self, model_key: str) -> bool:
+        """A hosted model API (model entry api = "gemini"): L-AG only, reached through its container's proxy. No
+        client is made for it here: no probes or token counting, and our server's key never goes there."""
+        return self.config["models"][model_key].get("api", "openai") != "openai"
+
     def _client(self, model_key: str, url: str | None = None):
         url = url or self.base_urls(model_key)[0]
         with self._client_lock:     # sweep workers may share a URL: publish the client last
@@ -211,9 +217,7 @@ class Experiment:
         model_cfg = self.config["models"][rc.model]
         gen = self.config["generation"]
         max_out, window = gen["max_output_tokens"], model_cfg["context_window"]
-        # A hosted model API (model entry api = "gemini"): L-AG only, reached through its container's proxy. No
-        # probes or token counting against it, and our server's key never goes there.
-        hosted = model_cfg.get("api", "openai") != "openai"
+        hosted = self._hosted(rc.model)
         if hosted and rc.level != "L-AG":
             raise NotImplementedError(f"{rc.model}: a hosted model API is wired up for L-AG only")
         client = None if hosted else self._client(rc.model, base_url)
@@ -240,6 +244,9 @@ class Experiment:
             if uses_embedder:
                 self.embedder().stats.reset()
             options = _level_options(rc)
+            if rc.query_mode == "task_vs_summary":      # built in the pre-flight; its cost is the index's
+                ws.summaries, meta = self.summary_index(ws, rc.model)
+                perf.update(summary_model=rc.model, **meta)
             if rc.query_mode == "model_queries":
                 def planner(t: Task, l1: ContextBlock, instruction: str):
                     msgs = render(t, l1, rc.prompt_arm, rc.prompt_version)
@@ -248,6 +255,13 @@ class Experiment:
                                        **({} if rc.thinking else {"thinking": False}))
                     return plan.content, plan.tokens_in, plan.tokens_out, plan.latency_s
                 options["planner"] = planner
+            if rc.query_mode == "draft_then_search":
+                def drafter(t: Task, l1: ContextBlock):     # the same call an L1 run makes
+                    draft = model_client().chat(render(t, l1, rc.prompt_arm, rc.prompt_version),
+                                                temperature=rc.temperature, seed=rc.seed, max_tokens=max_out,
+                                                **({} if rc.thinking else {"thinking": False}))
+                    return draft.content, draft.tokens_in, draft.tokens_out, draft.latency_s, draft.finish_reason
+                options["drafter"] = drafter
             perf["started_at"] = _now()
             ctx = LEVELS[rc.level](task, ws, **options)
             if uses_embedder:
@@ -261,11 +275,14 @@ class Experiment:
 
             if prompt_tokens + max_out > window:
                 result = _result(**base, label="no_fit", ctx_fits=False, tests=(0, 0, None),
-                                 tokens=(prompt_tokens, 0, prompt_tokens), latency=0.0, patch_path=None,
-                                 error=f"prompt {prompt_tokens} + max_output {max_out} > window {window}")
-                _set(result, perf)
+                                 # an L5 draft or planning call was made, and paid for, all the same
+                                 tokens=(prompt_tokens + ctx.extra_tokens_in, ctx.extra_tokens_out, prompt_tokens),
+                                 latency=ctx.extra_latency_s, patch_path=None,
+                                 error="; ".join(e for e in (f"prompt {prompt_tokens} + max_output {max_out} > "
+                                                             f"window {window}", ctx.note) if e))
+                _set(result, {**perf, "cold_start": restarted, "cold_method": cold_method})
                 bundle.write_bundle(run_dir, patch=None, messages=messages, response="", reasoning=None,
-                                    transcript=None, tests_output="", result=asdict(result))
+                                    transcript=list(ctx.transcript) or None, tests_output="", result=asdict(result))
                 _log(result)
                 return result
 
@@ -616,7 +633,8 @@ class Experiment:
         the report reads the latest per run_id). Failures aren't written, so they retry. Configs that
         collapse to the same run_id (e.g. a thinking arm under --no-thinking) run once.
         A level or variant that isn't implemented yet is skipped (reported once); a server error (timeout,
-        connection, HTTP status) skips that run, so the next `cbench run` retries it.
+        connection, HTTP status) skips that run, so the next `cbench run` retries it. So does a summary index
+        that can't be built in the pre-flight, for the task_vs_summary runs of that repo and model.
         clean=True: serial (one run at a time, each model's first server only) and the prefix cache is
         made cold before every run (make_cold: a cache reset, with a full restart on the first run,
         every CBENCH_RESTART_EVERY runs and when host memory runs low). A failed restart stops the sweep.
@@ -643,8 +661,36 @@ class Experiment:
         if needs_embed:
             print(f"pre-flight: embedding indexes for {', '.join(needs_embed)}", file=sys.stderr, flush=True)
             self.build_indexes(needs_embed)
-        unimplemented: set[str] = set()
+        # task_vs_summary: the summaries (one model call per function, the run's model) and their
+        # embeddings, once per repo and model, outside every run's cost. Not for hosted models: run_one
+        # rejects those runs. An index that can't be built drops only the runs that need it; they stay
+        # unrecorded, so the next sweep tries again
         failed: list[str] = []
+        for size, model in sorted({(rc.repo_size, rc.model) for rc in todo
+                                   if rc.query_mode == "task_vs_summary" and not self._hosted(rc.model)},
+                                  key=lambda x: ("SML".index(x[0]), x[1])):
+            print(f"pre-flight: function summaries for {size} [{model}]", file=sys.stderr, flush=True)
+            need = [rc for rc in todo if (rc.repo_size, rc.model, rc.query_mode) == (size, model, "task_vs_summary")]
+            try:
+                try:
+                    self.build_summaries(size, model)
+                except httpx.TransportError:        # server down: start it as the runs would, then carry on
+                    url = self.base_urls(model)[0]
+                    if self._up(model, url) or not env_value("CBENCH_RESTART_CMD"):
+                        raise
+                    print("the server doesn't answer: restarting the model server", file=sys.stderr, flush=True)
+                    self.restart_server(model, url)
+                    self.build_summaries(size, model)
+                need = [rc for rc in need if rc.retriever == "embed"]       # only these need the vectors
+                if need:
+                    self.embed_summaries(size, model)
+            except Exception as e:
+                dropped = {rc.run_id for rc in need}
+                todo = [rc for rc in todo if rc.run_id not in dropped]
+                failed += [f"[{rc.task_id} {config_label(asdict(rc))}] (summary index)" for rc in need]
+                print(f"pre-flight: no summary index for {size} [{model}], dropping its {len(need)} task_vs_summary "
+                      f"runs, will retry next run: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
+        unimplemented: set[str] = set()
         lock = threading.Lock()
         counter = iter(range(1, len(todo) + 1))
         numbers: dict[str, int] = {}
@@ -976,9 +1022,77 @@ class Experiment:
                 print("  index " + lines[-1], file=sys.stderr, flush=True)
         return lines
 
+    def _summary_cache(self, model_key: str) -> Path:
+        return self._path(self.config["paths"]["cache"]) / "summaries" / f"{model_key}.json"
+
     def build_summaries(self, repo_size: str, model_key: str) -> int:
-        """Cache one-line summaries per function (for L5 task_vs_summary)."""
-        raise NotImplementedError
+        """Cache one-line summaries per function (for L5 task_vs_summary). cbench index --summaries and
+        the sweep's pre-flight: one summarize_chunk call per function/class of the repo that has none yet,
+        stored in [paths].cache/summaries/<model>.json under summary_key(chunk_text), so a repeated or
+        interrupted build only asks for what is missing (saved every 25) and repos that share functions
+        (S inside M) share summaries. A one-off index cost: each summary keeps its tokens, and runs report
+        the repo's total as summary_index_tokens_in/out, never in their own tokens. Returns the number of
+        new summaries; raises on a model error (what was done so far stays cached) and, before any request,
+        for a hosted model."""
+        from .retrieval.base import chunk_text
+        if self._hosted(model_key):
+            raise NotImplementedError(f"{model_key}: a hosted model API is wired up for L-AG only, no summaries")
+        ws = load_workspace(self._path(self.config["repos"][repo_size]))
+        path = self._summary_cache(model_key)
+        cache = _load_summaries(path)
+        todo = {summary_key(t): (c.qualname, t) for c in ws.chunks
+                if summary_key(t := chunk_text(c)) not in cache}
+        start, new = time.monotonic(), {}
+        try:
+            for i, (key, (qualname, text)) in enumerate(todo.items(), 1):
+                summary, t_in, t_out, latency, finish = summarize_chunk(self._client(model_key), text)
+                new[key] = {"qualname": qualname, "summary": summary, "tokens_in": t_in,
+                            "tokens_out": t_out, "latency_s": round(latency, 2), "finish_reason": finish}
+                if i % 25 == 0:
+                    _save_summaries(path, new)
+        finally:
+            if new:
+                _save_summaries(path, new)
+        cache = _load_summaries(path)
+        _, meta = self.summary_index(ws, model_key)
+        cut = sum(cache[summary_key(chunk_text(c))].get("finish_reason") not in (None, "stop") for c in ws.chunks)
+        print(f"  summaries {repo_size} [{model_key}]: {len(ws.chunks)} functions, {len(todo)} new, index tokens "
+              f"in={meta['summary_index_tokens_in']} out={meta['summary_index_tokens_out']}, "
+              f"{meta['summary_index_latency_s']}s of model time, {cut} not ended by the model (check them), "
+              f"hash {meta['summary_index_hash']}, {time.monotonic() - start:.0f}s", file=sys.stderr, flush=True)
+        return len(todo)
+
+    def summary_index(self, ws: Workspace, model_key: str) -> tuple[dict[str, str], dict]:
+        """(qualname -> summary, the index's record fields) for every function/class in ws, from the cache
+        build_summaries fills: summary_index_tokens_in/out and _latency_s (the whole repo's index, a one-off
+        cost) and summary_index_hash (sha256 over the qualname/summary pairs, 12 hex: which summaries a run
+        searched; a rebuilt or changed index gets a new one). Raises ValueError if any is missing: that run
+        fails, not the sweep's worker."""
+        from .retrieval.base import chunk_text
+        cache = _load_summaries(self._summary_cache(model_key))
+        found = {c.qualname: cache.get(summary_key(chunk_text(c))) for c in ws.chunks}
+        if missing := [q for q, e in found.items() if e is None]:
+            raise ValueError(f"{len(missing)} of {len(found)} functions have no summary for {model_key} "
+                             f"(first: {missing[0]}); run `cbench index --summaries --model {model_key}`")
+        summaries = {q: e["summary"] for q, e in found.items()}
+        pairs = "".join(f"{q}\t{summaries[q]}\n" for q in sorted(summaries))
+        return summaries, {"summary_index_tokens_in": sum(e["tokens_in"] for e in found.values()),
+                           "summary_index_tokens_out": sum(e["tokens_out"] for e in found.values()),
+                           "summary_index_latency_s": round(sum(e["latency_s"] for e in found.values()), 2),
+                           "summary_index_hash": hashlib.sha256(pairs.encode()).hexdigest()[:12]}
+
+    def embed_summaries(self, repo_size: str, model_key: str) -> str:
+        """Embed the summary texts the task_vs_summary index searches (l5_function_rag.summary_text), so
+        the vectors are cached before any run, as build_indexes does for chunk_text. Returns a report line."""
+        from .levels.l5_function_rag import summary_text
+        ws = load_workspace(self._path(self.config["repos"][repo_size]))
+        summaries, _ = self.summary_index(ws, model_key)
+        start = time.monotonic()
+        self.retrievers()["embed"]().index([c.qualname for c in ws.chunks],
+                                           [summary_text(c, summaries[c.qualname]) for c in ws.chunks])
+        line = f"{repo_size} summaries [{model_key}]: {len(ws.chunks)} texts, {time.monotonic() - start:.0f}s"
+        print("  index " + line, file=sys.stderr, flush=True)
+        return line
 
     def validate_retrieval(self, retrievers: list[str], repo_size: str = "S") -> str:
         """recall@1/3/8 of planted helpers per retriever, function and file level (query = task
@@ -1003,6 +1117,49 @@ class Experiment:
 
 
 
+
+# L5 task_vs_summary: one-line summaries per function, built at index time (cbench index --summaries,
+# sweep pre-flight), never inside a run. Neutral on purpose: what the code does, nothing about reuse.
+# Deterministic and independent of the run's thinking arm, so both arms search the same index.
+SUMMARY_INSTRUCTION = ("Describe what this Python function or class does in one plain-English sentence "
+                       "of at most 25 words. Reply with that sentence only.")
+SUMMARY_MAX_TOKENS = 128
+SUMMARY_SEED = 0
+
+
+def summary_key(text: str) -> str:
+    """Cache key of a summary: sha256 over the generation settings (instruction, max tokens, seed) and the
+    function's chunk_text, so a changed setting or function gets a new summary and an unchanged one is
+    reused across repos."""
+    return hashlib.sha256(f"{SUMMARY_INSTRUCTION}\0{SUMMARY_MAX_TOKENS}\0{SUMMARY_SEED}\0{text}".encode()).hexdigest()
+
+
+def _load_summaries(path: Path) -> dict[str, dict]:
+    return json.loads(path.read_text()) if path.is_file() else {}
+
+
+def _save_summaries(path: Path, new: dict[str, dict]) -> None:
+    """Add `new` to the cache file, keeping what other builders (threads or processes) saved meanwhile. A
+    summary already on disk wins, so runs that searched it keep their summary_index_hash."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path.with_suffix(".lock"), "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)            # per open file, so it holds between threads too
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps({**new, **_load_summaries(path)}, indent=0, sort_keys=True))
+        tmp.replace(path)
+
+
+def summarize_chunk(client, text: str) -> tuple[str, int, int, float, str | None]:
+    """One model call: (summary, tokens_in, tokens_out, latency_s, finish_reason) for one function or class, given
+    its chunk_text (path, qualname, source). Temperature 0, thinking off, fixed seed. The reply is cut
+    to its first non-empty line, without surrounding quotes or backticks; raises if nothing is left."""
+    msgs = [{"role": "user", "content": f"{SUMMARY_INSTRUCTION}\n\n```python\n{text}\n```"}]
+    r = client.chat(msgs, temperature=0, seed=SUMMARY_SEED, max_tokens=SUMMARY_MAX_TOKENS, thinking=False)
+    lines = (ln.strip().strip("`'\"").strip() for ln in (r.content or "").splitlines())
+    line = next((ln for ln in lines if ln), "")
+    if not line:
+        raise ValueError(f"empty summary (finish_reason={r.finish_reason})")
+    return line, r.tokens_in, r.tokens_out, r.latency_s, r.finish_reason
 
 def _seen_text(run_dir: Path) -> str | None:
     """What the levels put in front of the model, from a bundle: the <context> block plus every

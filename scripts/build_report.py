@@ -201,8 +201,6 @@ def expected_runs(rows: list[dict]) -> collections.Counter:
             return out
         for thinking, rnd in ((False, "off"), (True, "final")):
             for c in exp.configs(models=[models[0][0]], thinking=thinking):
-                if c.level == "L5" and c.query_mode in ("task_vs_summary", "draft_then_search"):
-                    continue
                 out[rnd, level_label(asdict(c))] += 1
     except Exception:            # the page still renders from what is recorded
         pass
