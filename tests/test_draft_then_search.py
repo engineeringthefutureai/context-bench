@@ -147,3 +147,25 @@ def test_no_fit_keeps_the_side_call(tmp_path, monkeypatch, mode, step):
     assert (r.tokens_in, r.tokens_out, r.latency_s) == (10**6 + 100, 10, 1.5)
     assert json.loads(transcript.read_text().splitlines()[0])["step"] == step
     assert "fell back to the task text" in r.error and (r.cold_start, r.cold_method) == (True, "reset")
+
+
+@pytest.mark.parametrize("reply, query", [
+    # prose between two blocks that aren't code is not code
+    ('```json\n{"path": "a"}\n```\nI first need to see the files.\n```json\n{"path": "b"}\n```\n', []),
+    ('No <file> block yet.\n```bash\nls\n```\nThen this.\n```bash\ncat a.py\n```\n', []),
+    # thinking is not the draft, closed or cut off at the output cap
+    ("<think>\n```python\nbad = 1\n```\n</think>\n```python\ngood = 2\n```\n", ["good = 2"]),
+    ("<think>\n```python\nbad = 1\n```\nso", []),
+    # every code block counts, labelled or not
+    ("```\na = 1\n```\ntext\n```\nb = 2\n```\n", ["a = 1\nb = 2"]),
+    ("```python\na = 1\n```\ntext\n```\nb = 2\n```\n```json\n{}\n```\n", ["a = 1\nb = 2"]),
+    ("```file path=x.py\na = 1\n```\n```SQL\nselect 1\n```\n", ["a = 1\nselect 1"]),
+    # indented blocks (in a list) and CRLF line ends
+    ("1. x\n   ```python\n   a = 1\n   ```\n", ["   a = 1"]),
+    ("```python\r\na = 1\r\n```\r\ntext\r\n```json\r\n{}\r\n```\r\n", ["a = 1"]),
+])
+def test_query_from_fenced_drafts(reply, query):
+    assert draft_queries(reply, WS.files, "new.py") == query
+    ctx = LEVELS["L5"](_tasks()["reuse-002"], WS, query_mode="draft_then_search",
+                       drafter=lambda *a: (reply, 1, 1, 0.1, "stop"))
+    assert ("fell back" in (ctx.note or "")) == (not query)             # the note says so exactly when it does

@@ -50,7 +50,8 @@ draft_then_search in detail
   new file: all of it). The output format returns whole files, so searching with the reply itself would
   mostly search with the unchanged target file. Longer than QUERY_CHARS: consecutive windows, one query
   each, merged round-robin by rank like model_queries (nothing is cut). A draft without <file> blocks is
-  read leniently (missing closing tag; without any <file> tag every fenced code block). If it still adds
+  read leniently (missing closing tag; without any <file> tag every fenced code block, labelled as code or
+  not labelled; JSON or shell fences aren't code). <think> sections are left out. If it still adds
   no code, fall back to the task text and say so in the run's error, as for a draft cut off at the output
   cap. Report the share of fallbacks next to this mode's results: those runs behave like task_vs_code.
   Cost and records: as model_queries (extra_*, transcript.jsonl). The final call doesn't see the draft.
@@ -89,8 +90,12 @@ PLAN_INSTRUCTION = ("First step, before making the change: list up to {n} search
 # (task, L1-style context) -> (draft_text, tokens_in, tokens_out, latency_s, finish_reason); the runner
 # supplies it
 Drafter = Callable[[Task, ContextBlock], tuple[str, int, int, float, str | None]]
-# a fenced code block, by its info string (JSON or shell fences are pretend tool calls, not code)
-_CODE_BLOCK = re.compile(r"^```(?:python|py|sql|html|file\b[^\n]*)[ \t]*\n(.*?)^```", re.DOTALL | re.MULTILINE | re.IGNORECASE)
+# any fenced block: (info string, body). Matching every block, code or not, keeps the text between two blocks out
+_FENCED = re.compile(r"^[ \t]*```([^\n`]*)\n(.*?)^[ \t]*```[ \t\r]*$", re.DOTALL | re.MULTILINE)
+# the info strings of code; none counts as code, JSON or shell (pretend tool calls) don't
+_CODE_INFO = re.compile(r"\s*(?:(?:python|py|sql|html)\s*|file\b.*)?", re.IGNORECASE)
+_THINK = re.compile(r"<think>.*?(?:</think>|\Z)", re.DOTALL)        # also one the output cap cut off
+_FILE_TAG = re.compile(r"<file\s+path\s*=", re.IGNORECASE)
 # (task, L1-style context, instruction) -> (raw planning reply, tokens_in, tokens_out, latency_s); the
 # runner supplies it (same system prompt, prompt arm and thinking setting as the final call)
 Planner = Callable[[Task, ContextBlock, str], tuple[str, int, int, float]]
@@ -122,9 +127,11 @@ def parse_queries(reply: str, limit: int = N_QUERIES) -> list[str]:
 def draft_queries(reply: str, files: dict[str, str], target_file: str) -> list[str]:
     """draft_then_search: the code the draft adds, as search queries: per file, the lines that are new or
     changed against `files` (path -> text), joined and split into windows of QUERY_CHARS. [] if none."""
-    drafted = parse_files_lenient(reply, target_file)
-    if "<file" not in reply and (blocks := _CODE_BLOCK.findall(reply)):
-        drafted = {target_file: "\n".join(blocks)}       # the lenient parse keeps only the last one
+    reply = _THINK.sub("", reply)
+    if _FILE_TAG.search(reply):
+        drafted = parse_files_lenient(reply, target_file)
+    else:                       # every code block; the lenient parse would take the last fence, whatever it is
+        drafted = {target_file: "\n".join(body for info, body in _FENCED.findall(reply) if _CODE_INFO.fullmatch(info))}
     added: list[str] = []
     for path, text in drafted.items():
         old, new = files.get(posixpath.normpath(path), "").splitlines(), text.splitlines()
