@@ -1,4 +1,6 @@
 """cbench run --clean: serial, model server restarted before every run (fake command + client)."""
+import subprocess
+
 import numpy as np
 
 from context_bench import results
@@ -255,3 +257,54 @@ def test_a_run_queued_again_stays_in_the_sweep_status(tmp_path, monkeypatch):
     exp.sweep(["L0", "L1"], task_ids=["control-001", "control-002"])
     assert state["seen"] == ["running"]
     assert any(r["run_id"] == first["id"] for r in results.load(exp.results_path))
+
+
+def _summary_sweep(tmp_path, monkeypatch, up):
+    """A clean sweep of task_vs_summary and L1 on a fake server that starts out up or down; returns
+    (rows, events), events being the order of restarts, cache resets, summary builds and run calls."""
+    import httpx
+    from test_summaries import BM25_SUMMARY, L1, ModelFake, SUMMARY_INSTRUCTION, _experiment as summary_experiment
+    events, state = [], {"up": up}
+
+    class Server(ModelFake):
+        def ready(self):
+            return state["up"]
+
+        def reset_prefix_cache(self):
+            events.append("reset")
+            return True
+
+        def chat(self, messages, **kw):
+            if not state["up"]:
+                raise httpx.ConnectError("[Errno 111] Connection refused")
+            kind = ("summary" if messages[-1]["content"].startswith(SUMMARY_INSTRUCTION) else
+                    "warm-up" if messages[-1]["content"] == "Reply with OK." else "run")
+            if events[-1:] != [kind]:
+                events.append(kind)
+            return super().chat(messages, **kw)
+    exp = summary_experiment(tmp_path, Server())
+    exp.config["config"] = [BM25_SUMMARY, L1]
+    real = subprocess.run
+
+    def run(cmd, *a, **kw):
+        if cmd != "start-the-server":
+            return real(cmd, *a, **kw)
+        events.append("restart")
+        state["up"] = True
+    monkeypatch.setattr("context_bench.runner.subprocess.run", run)
+    monkeypatch.setattr("context_bench.runner._free_mb", lambda: 10**6)
+    monkeypatch.setenv("CBENCH_RESTART_CMD", "start-the-server")
+    exp.sweep(repo_sizes=["S"], task_ids=["reuse-002"], thinking=False, clean=True)
+    return results.load(exp.results_path), events
+
+
+def test_clean_sweep_starts_a_server_that_is_down_for_the_summaries(tmp_path, monkeypatch):
+    rows, events = _summary_sweep(tmp_path, monkeypatch, up=False)
+    assert events == ["restart", "warm-up", "summary", "restart", "warm-up", "run", "reset", "run"]
+    assert [r["cold_method"] for r in rows] == ["restart", "reset"]     # both runs still start cold
+
+
+def test_summaries_cost_no_restart_when_the_server_answers(tmp_path, monkeypatch):
+    rows, events = _summary_sweep(tmp_path, monkeypatch, up=True)
+    assert events == ["summary", "restart", "warm-up", "run", "reset", "run"]
+    assert [r["cold_method"] for r in rows] == ["restart", "reset"]

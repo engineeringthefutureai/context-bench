@@ -668,7 +668,15 @@ class Experiment:
             print(f"pre-flight: function summaries for {size} [{model}]", file=sys.stderr, flush=True)
             need = [rc for rc in todo if (rc.repo_size, rc.model, rc.query_mode) == (size, model, "task_vs_summary")]
             try:
-                self.build_summaries(size, model)
+                try:
+                    self.build_summaries(size, model)
+                except httpx.TransportError:        # server down: start it as the runs would, then carry on
+                    url = self.base_urls(model)[0]
+                    if self._up(model, url) or not env_value("CBENCH_RESTART_CMD"):
+                        raise
+                    print("the server doesn't answer: restarting the model server", file=sys.stderr, flush=True)
+                    self.restart_server(model, url)
+                    self.build_summaries(size, model)
                 need = [rc for rc in need if rc.retriever == "embed"]       # only these need the vectors
                 if need:
                     self.embed_summaries(size, model)
