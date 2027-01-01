@@ -120,3 +120,30 @@ def test_clean_mode_makes_the_cache_cold_once_before_the_draft(tmp_path, monkeyp
     r = exp.run_one(RunConfig(task_id="reuse-002", level="L5", model=exp.default_model, seed=1, retriever="bm25",
                               query_mode="draft_then_search", thinking=False), cold_start=True)
     assert seen == [0] and len(client.calls) == 2 and r.cold_start is True
+
+
+@pytest.mark.parametrize("mode, step", [("draft_then_search", "draft"), ("model_queries", "planning"),
+                                        ("task_vs_code", None)])
+def test_no_fit_keeps_the_side_call(tmp_path, monkeypatch, mode, step):
+    """The final prompt doesn't fit: the draft or planning call made before it stays in the run's cost,
+    transcript and note. A mode without one records what it did before."""
+    class Client:
+        def server_sampling(self):
+            return {}
+        def count_prompt_tokens(self, messages):
+            return 10**6
+        def chat(self, messages, **kw):
+            return ChatResult(content="", tokens_in=100, tokens_out=10, latency_s=1.5, finish_reason="stop")
+    exp = _experiment(tmp_path, Client())
+    monkeypatch.setattr(exp, "make_cold", lambda *a: "reset")
+    r = exp.run_one(RunConfig(task_id="reuse-002", level="L5", model=exp.default_model, seed=1, retriever="bm25",
+                              query_mode=mode, thinking=False), cold_start=True)
+    transcript = tmp_path / "runs" / r.run_id / "transcript.jsonl"
+    assert r.label == "no_fit" and not r.ctx_fits and r.peak_ctx_tokens == 10**6 and "> window" in r.error
+    if step is None:
+        assert (r.tokens_in, r.tokens_out, r.latency_s, r.cold_start) == (10**6, 0, 0.0, False)
+        assert not transcript.exists()
+        return
+    assert (r.tokens_in, r.tokens_out, r.latency_s) == (10**6 + 100, 10, 1.5)
+    assert json.loads(transcript.read_text().splitlines()[0])["step"] == step
+    assert "fell back to the task text" in r.error and (r.cold_start, r.cold_method) == (True, "reset")

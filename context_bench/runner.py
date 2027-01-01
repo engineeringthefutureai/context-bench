@@ -275,11 +275,14 @@ class Experiment:
 
             if prompt_tokens + max_out > window:
                 result = _result(**base, label="no_fit", ctx_fits=False, tests=(0, 0, None),
-                                 tokens=(prompt_tokens, 0, prompt_tokens), latency=0.0, patch_path=None,
-                                 error=f"prompt {prompt_tokens} + max_output {max_out} > window {window}")
-                _set(result, perf)
+                                 # an L5 draft or planning call was made, and paid for, all the same
+                                 tokens=(prompt_tokens + ctx.extra_tokens_in, ctx.extra_tokens_out, prompt_tokens),
+                                 latency=ctx.extra_latency_s, patch_path=None,
+                                 error="; ".join(e for e in (f"prompt {prompt_tokens} + max_output {max_out} > "
+                                                             f"window {window}", ctx.note) if e))
+                _set(result, {**perf, "cold_start": restarted, "cold_method": cold_method})
                 bundle.write_bundle(run_dir, patch=None, messages=messages, response="", reasoning=None,
-                                    transcript=None, tests_output="", result=asdict(result))
+                                    transcript=list(ctx.transcript) or None, tests_output="", result=asdict(result))
                 _log(result)
                 return result
 
