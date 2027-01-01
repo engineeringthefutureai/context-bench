@@ -178,3 +178,31 @@ def test_embed_preflight_leaves_only_the_query_to_the_run(tmp_path):
     r = exp.run_one(rc)
     target = sum(c.path == "shopkit/catalog/models.py" for c in ws.chunks)
     assert inner.texts == len(ws.chunks) + 1 and r.embed_cache_hits == len(ws.chunks) - target
+
+
+def test_hosted_model_gets_no_client_and_no_request(tmp_path, monkeypatch, capsys):
+    """A hosted model (api other than "openai") is L-AG only: neither the sweep's pre-flight nor
+    build_summaries may contact it, since the client would send it CBENCH_API_KEY."""
+    import httpx
+    from context_bench.llm import OpenAICompatClient
+    monkeypatch.setenv("CBENCH_API_KEY", "dummy-key")
+    made, requests = [], []
+
+    def handler(req):
+        requests.append(req)
+        return httpx.Response(200, json={"choices": [{"message": {"content": "Does x."}, "finish_reason": "stop"}],
+                                         "usage": {}})
+
+    def factory(m, url):
+        made.append(url)
+        return OpenAICompatClient(url, m["model"], transport=httpx.MockTransport(handler))
+    exp = _experiment(tmp_path, None)
+    exp._client_factory = factory
+    exp.config["config"] = [{"level": "L5", "retriever": "bm25", "query_mode": "task_vs_summary"}]
+    hosted = "gemini-3.5-flash-lite"
+    exp.sweep(models=[hosted], repo_sizes=["S"], task_ids=["reuse-002"], thinking=True)
+    assert (made, requests) == ([], []) and not (tmp_path / "results.jsonl").exists()
+    assert "wired up for L-AG only" in capsys.readouterr().err          # rejected by run_one, as before
+    with pytest.raises(NotImplementedError, match="hosted model API"):
+        exp.build_summaries("S", hosted)
+    assert (made, requests) == ([], [])

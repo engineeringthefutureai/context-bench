@@ -127,6 +127,11 @@ class Experiment:
         m = self.config["models"][model_key]
         return m.get("base_urls") or [m["base_url"]]
 
+    def _hosted(self, model_key: str) -> bool:
+        """A hosted model API (model entry api = "gemini"): L-AG only, reached through its container's proxy. No
+        client is made for it here: no probes or token counting, and our server's key never goes there."""
+        return self.config["models"][model_key].get("api", "openai") != "openai"
+
     def _client(self, model_key: str, url: str | None = None):
         url = url or self.base_urls(model_key)[0]
         with self._client_lock:     # sweep workers may share a URL: publish the client last
@@ -211,9 +216,7 @@ class Experiment:
         model_cfg = self.config["models"][rc.model]
         gen = self.config["generation"]
         max_out, window = gen["max_output_tokens"], model_cfg["context_window"]
-        # A hosted model API (model entry api = "gemini"): L-AG only, reached through its container's proxy. No
-        # probes or token counting against it, and our server's key never goes there.
-        hosted = model_cfg.get("api", "openai") != "openai"
+        hosted = self._hosted(rc.model)
         if hosted and rc.level != "L-AG":
             raise NotImplementedError(f"{rc.model}: a hosted model API is wired up for L-AG only")
         client = None if hosted else self._client(rc.model, base_url)
@@ -654,8 +657,10 @@ class Experiment:
             print(f"pre-flight: embedding indexes for {', '.join(needs_embed)}", file=sys.stderr, flush=True)
             self.build_indexes(needs_embed)
         # task_vs_summary: the summaries (one model call per function, the run's model) and their
-        # embeddings, once per repo and model, outside every run's cost
-        for size, model in sorted({(rc.repo_size, rc.model) for rc in todo if rc.query_mode == "task_vs_summary"},
+        # embeddings, once per repo and model, outside every run's cost. Not for hosted models: run_one
+        # rejects those runs
+        for size, model in sorted({(rc.repo_size, rc.model) for rc in todo
+                                   if rc.query_mode == "task_vs_summary" and not self._hosted(rc.model)},
                                   key=lambda x: ("SML".index(x[0]), x[1])):
             print(f"pre-flight: function summaries for {size} [{model}]", file=sys.stderr, flush=True)
             self.build_summaries(size, model)
@@ -1005,8 +1010,11 @@ class Experiment:
         interrupted build only asks for what is missing (saved every 25) and repos that share functions
         (S inside M) share summaries. A one-off index cost: each summary keeps its tokens, and runs report
         the repo's total as summary_index_tokens_in/out, never in their own tokens. Returns the number of
-        new summaries; raises on a model error (what was done so far stays cached)."""
+        new summaries; raises on a model error (what was done so far stays cached) and, before any request,
+        for a hosted model."""
         from .retrieval.base import chunk_text
+        if self._hosted(model_key):
+            raise NotImplementedError(f"{model_key}: a hosted model API is wired up for L-AG only, no summaries")
         ws = load_workspace(self._path(self.config["repos"][repo_size]))
         path = self._summary_cache(model_key)
         cache = _load_summaries(path)
